@@ -804,6 +804,8 @@ public sealed partial class AppState : INotifyPropertyChanged
             }
         }
     }
+    private bool _hasAssemblyAiKey;
+    public bool HasAssemblyAiKey { get => _hasAssemblyAiKey; private set => SetField(ref _hasAssemblyAiKey, value); }
     private bool _hasCustomKey; public bool HasCustomKey { get => _hasCustomKey; private set => SetField(ref _hasCustomKey, value); }
     private bool _hasJevKey; public bool HasJevKey { get => _hasJevKey; private set => SetField(ref _hasJevKey, value); }
     private bool _hasGeminiDecisionKey; public bool HasGeminiDecisionKey { get => _hasGeminiDecisionKey; private set => SetField(ref _hasGeminiDecisionKey, value); }
@@ -866,6 +868,10 @@ public sealed partial class AppState : INotifyPropertyChanged
             ? key
             : null;
 
+    /// <summary>Saved AssemblyAI API key, or null when none is stored.</summary>
+    public string? AssemblyAiApiKey =>
+        _secrets.Load(SecretAccount.AssemblyAI) is { Length: > 0 } key ? key : null;
+
     /// <summary>
     /// Who judges whether a sentence with Benson's name in it was said to Benson: the helper model, or else Jev on
     /// OpenRouter. An OpenRouter key is used only while Benson's model runs on OpenRouter too, so the words go nowhere
@@ -888,11 +894,13 @@ public sealed partial class AppState : INotifyPropertyChanged
         HasOpenRouterKey = _secrets.Exists(SecretAccount.OpenRouter);
         HasChatGPTSignIn = _secrets.Exists(SecretAccount.ChatGPT);
         HasDeepSeekKey = _secrets.Exists(SecretAccount.DeepSeek);
+        HasAssemblyAiKey = _secrets.Exists(SecretAccount.AssemblyAI);
         HasCustomKey = _secrets.Exists(SecretAccount.Custom);
         HasJevKey = _secrets.Exists(SecretAccount.Jev);
         HasGeminiDecisionKey = _secrets.Exists(SecretAccount.GeminiDecision);
         OnPropertyChanged(nameof(HasAnyPrimaryKey));
         OnPropertyChanged(nameof(HasUsablePrimaryProvider));
+        OnPropertyChanged(nameof(UsesAssemblyAiCommandStt));
     }
 
     // Persisted preferences
@@ -944,6 +952,38 @@ public sealed partial class AppState : INotifyPropertyChanged
     public bool UpdatesAutomatically { get => _settings.UpdatesAutomatically; set { if (_settings.UpdatesAutomatically != value) { _settings.UpdatesAutomatically = value; Persist(); OnPropertyChanged(); } } }
     /// <summary>"Keep listening for", in minutes since Benson was last used: one of <c>OpenMicWindow.Choices</c>.</summary>
     public int OpenMicMinutes { get => OpenMicWindow.ChoiceClosestTo(_settings.OpenMicMinutes); set { if (_settings.OpenMicMinutes != value) { _settings.OpenMicMinutes = value; Persist(); OnPropertyChanged(); } } }
+
+    /// <summary>Local ASR or AssemblyAI STT 3.7 Realtime Agent for voice commands after wake / shortcut.</summary>
+    public CommandSttProvider CommandSttProvider
+    {
+        get => _settings.CommandSttProvider;
+        set
+        {
+            if (_settings.CommandSttProvider == value) return;
+            _settings.CommandSttProvider = value;
+            Persist();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(UsesAssemblyAiCommandStt));
+        }
+    }
+
+    /// <summary>AssemblyAI turn-detection preset. Defaults to balanced.</summary>
+    public AssemblyAiRealtimeMode AssemblyAiMode
+    {
+        get => AssemblyAiRealtimeModeExtensions.Parse(_settings.AssemblyAiMode);
+        set
+        {
+            string raw = value.ToQueryValue();
+            if (string.Equals(_settings.AssemblyAiMode, raw, StringComparison.OrdinalIgnoreCase)) return;
+            _settings.AssemblyAiMode = raw;
+            Persist();
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>True when AssemblyAI is chosen and a key is saved.</summary>
+    public bool UsesAssemblyAiCommandStt =>
+        CommandSttProvider == CommandSttProvider.AssemblyAI && HasAssemblyAiKey;
     /// <summary>How Benson words its replies, and what it calls the person. Nothing unless chosen.</summary>
     public Persona Persona { get => Personas.Parse(_settings.Persona); set { if (Persona != value) { _settings.Persona = value.ToString(); Persist(); OnPropertyChanged(); } } }
     public string CallMe { get => _settings.CallMe ?? ""; set { var v = Personas.CleanName(value); if (CallMe != v) { _settings.CallMe = v; Persist(); OnPropertyChanged(); } } }

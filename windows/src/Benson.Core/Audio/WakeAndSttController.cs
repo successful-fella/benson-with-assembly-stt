@@ -350,6 +350,17 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             MicrophoneIsWantedAgain();
         }
 
+        if (e.PropertyName is nameof(AppState.IsSessionAwake)
+            or nameof(AppState.IsWakeListeningEnabled)
+            or nameof(AppState.IsListeningPausedForLock)
+            or nameof(AppState.IsMuted)
+            or nameof(AppState.CommandSttProvider)
+            or nameof(AppState.HasAssemblyAiKey)
+            or nameof(AppState.UsesAssemblyAiCommandStt))
+        {
+            SyncAssemblyAiSession();
+        }
+
         if (e.PropertyName is nameof(AppState.Phase)
             or nameof(AppState.IsSessionAwake)
             or nameof(AppState.IsWakeListeningEnabled)
@@ -1451,6 +1462,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             running = _isRunning;
         }
 
+        _ = CloseAssemblyAiSessionAsync();
         MarkCommandCommitted();
         _appState.IsSessionAwake = false;
         if (!_hasRunningTask() || _appState.Phase is JarvisPhase.Listening or JarvisPhase.Error)
@@ -1612,6 +1624,9 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             usingEb = _usingEarlybirdGate;
         }
         if (muted) return;
+
+        if (WantsAssemblyAiCommandStt && _appState.IsSessionAwake && pcm16k.Length > 0)
+            FeedAssemblyAiPcm(pcm16k);
 
         if (!usingEb && pcm16k.Length > 0)
         {
@@ -3359,6 +3374,23 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             return;
         }
 
+        // AssemblyAI already produced an end-of-turn transcript: deliver it without local refine.
+        if (TakeAssemblyAiFinalTranscript() is { Length: > 0 } assemblyFinal)
+        {
+            if (fromOpenSession && VoiceTurnPolicy.IsTrivialOpenSessionNoise(assemblyFinal, wakeWord, isAnswer))
+            {
+                LogIgnored(TookItForNoise, shown);
+                ResetPhaseToSleepingIfIdle();
+                if (isRunning) BeginRecognitionSession();
+                return;
+            }
+            _appState.AppendLog($"STT (AssemblyAI): {assemblyFinal}");
+            lock (_stateLock) _lastCommittedWavData = wavForDecision;
+            DispatchFinalText(assemblyFinal, fromOpenSession, isAnswer, activePttMode, address);
+            if (isRunning) BeginRecognitionSession();
+            return;
+        }
+
         if (usedEarlybird)
         {
             float cachedMinConf = cachedEarlybirdUpdate is { Words.Count: > 0 }
@@ -4448,6 +4480,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             if (_disposed) return;
             _disposed = true;
         }
+        _ = CloseAssemblyAiSessionAsync();
         Stop();
     }
 }

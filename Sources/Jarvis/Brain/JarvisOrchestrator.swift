@@ -6264,6 +6264,17 @@ public final class JarvisOrchestrator {
                         SoundCuePlayer.shared.play(.done)
                         if run.taken > 0, !hadTrouble { state.smile() }
                     }
+                    // Wake-word / shortcut sessions stop after the job so STT is not left open.
+                    if ListeningSessionPolicy.shouldStopAfterJob(
+                        wasSideTalk: false,
+                        hasChainedNextCommand: false,
+                        isEndCheckRest: false,
+                        staysOn: state.staysOn,
+                        shortAnswerOpen: ShortAnswerWindow.isOpenNow,
+                        confirmationPending: state.pendingConfirmation != nil
+                    ) {
+                        state.isSessionAwake = false
+                    }
                     SkillRecorder.shared.finish(completed: true)
                     let undoSummary = ActionJournal.shared.finishTask()
                     shared.undoIsOffered = undoSummary != nil

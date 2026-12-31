@@ -856,15 +856,36 @@ internal sealed class SettingsWindow : Window
             UiKit.Row("Listen for the wake word", UiKit.Toggle(_state.IsWakeListeningEnabled, v => _host.SetListening(v)), "Listening pauses by itself while the computer is locked or asleep."),
             UiKit.Row("Wake phrase", WakePhrase(ownName), "\"Hey Benson\" is harder to trigger by accident than the name alone."),
             ownName,
-            UiKit.Row("Keep listening for", UiKit.Combo(OpenMicWindow.Choices.Select(m => (m, OpenMicWindow.Label(m))), _state.OpenMicMinutes, m => _state.OpenMicMinutes = m), $"Counted from the last time you used {AssistantName.Current}. After that, say its name again. \"Sleep\" ends it at once."),
+            UiKit.Row("Keep listening for", UiKit.Combo(OpenMicWindow.Choices.Select(m => (m, OpenMicWindow.Label(m))), _state.OpenMicMinutes, m => _state.OpenMicMinutes = m),
+                $"After a command finishes, {AssistantName.Current} stops active listening and waits for its name or the talk shortcut again. This timeout only covers a wake with no follow-up. \"Sleep\" ends it at once."),
             UiKit.Row("Sound chimes", UiKit.Toggle(_state.EnableChimes, v => _state.EnableChimes = v), $"Subtle sounds when {AssistantName.Current} wakes, finishes a task or needs you to confirm. Reminders always make one.")));
 
-        // Speech recognition picks itself: Earlybird hears the wake phrase and the voice pack transcribes commands.
+        // Speech recognition: local ASR or AssemblyAI STT 3.7 Realtime Agent for commands.
         var voicePackDownload = VoicePackDownload();
         _voicePackRemove = UiKit.Button("Remove", _host.RemoveParakeet, destructive: true);
         SyncVoicePackButtons();
+        var sttProviders = new[]
+        {
+            (CommandSttProvider.Local, CommandSttProvider.Local.DisplayName()),
+            (CommandSttProvider.AssemblyAI, CommandSttProvider.AssemblyAI.DisplayName()),
+        };
+        var assemblyModes = new[]
+        {
+            (AssemblyAiRealtimeMode.Balanced, AssemblyAiRealtimeMode.Balanced.DisplayName()),
+            (AssemblyAiRealtimeMode.MinLatency, AssemblyAiRealtimeMode.MinLatency.DisplayName()),
+            (AssemblyAiRealtimeMode.MaxAccuracy, AssemblyAiRealtimeMode.MaxAccuracy.DisplayName()),
+        };
+        var assemblyKeyBox = new TextBox { PasswordChar = '\u2022', Watermark = "Paste your AssemblyAI API key", MinWidth = 280, FontSize = 12 };
+        var assemblyKeyStatus = UiKit.Text(string.Empty, 11.5, UiKit.Muted);
         stack.Children.Add(UiKit.Section("Speech recognition",
-            UiKit.Text("Speech is recognized on this computer. Earlybird hears the wake phrase; the voice pack (Parakeet, in your language) writes down what you say, and Silero speech detection ignores noise.", 12, UiKit.Muted, wrap: true),
+            UiKit.Row("Speech model", UiKit.Combo(sttProviders, _state.CommandSttProvider, v => _state.CommandSttProvider = v),
+                "Wake word stays local. AssemblyAI opens a streaming session only after wake or the talk shortcut, and closes when the job finishes."),
+            UiKit.Text(_state.CommandSttProvider.Detail(), 12, UiKit.Muted, wrap: true),
+            UiKit.Row("Mode", UiKit.Combo(assemblyModes, _state.AssemblyAiMode, v => _state.AssemblyAiMode = v),
+                "Automatic Language Detection is on (32 languages with native code-switching)."),
+            KeyRow(SecretAccount.AssemblyAI, assemblyKeyBox, assemblyKeyStatus),
+            assemblyKeyStatus,
+            UiKit.Text("Speech is recognized on this computer when Local ASR is selected. Earlybird hears the wake phrase; the voice pack (Parakeet) writes commands.", 12, UiKit.Muted, wrap: true),
             VoicePackLineText(),
             new StackPanel
             {

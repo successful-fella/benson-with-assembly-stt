@@ -997,6 +997,10 @@ public final class AppState: ObservableObject {
     @Published public var transcriptionMode: TranscriptionMode {
         didSet { UserDefaults.standard.set(transcriptionMode.rawValue, forKey: TranscriptionMode.defaultsKey) }
     }
+    /// AssemblyAI Realtime Agent turn-detection preset when transcription mode is AssemblyAI.
+    @Published public var assemblyAiMode: AssemblyAIRealtime.Mode {
+        didSet { UserDefaults.standard.set(assemblyAiMode.rawValue, forKey: AssemblyAIRealtime.Mode.defaultsKey) }
+    }
     /// C8: Hold-to-Talk push-to-talk trigger (strictly OFF by default so existing Right Option scripts are untouched).
     @Published public var pushToTalkTrigger: PushToTalkTrigger {
         didSet { UserDefaults.standard.set(pushToTalkTrigger.rawValue, forKey: "jarvis.pushToTalkTrigger") }
@@ -1213,15 +1217,25 @@ public final class AppState: ObservableObject {
 
     /// A Groq key saved by an earlier version (it has no field in Settings any more).
     @Published public var hasGroqKey: Bool = false
+    /// AssemblyAI STT 3.7 Realtime Agent key.
+    @Published public var hasAssemblyAiKey: Bool = false
 
     /// The cloud speech-to-text service the saved keys unlock (OpenRouter first, then OpenAI, then Groq), or nil.
     public var cloudTranscriptionProvider: CloudTranscriptionProvider? {
         CloudTranscriptionPolicy.provider(hasOpenRouterKey: hasOpenRouterKey, hasOpenAIKey: hasOpenAIKey, hasGroqKey: hasGroqKey)
     }
 
-    /// The mode actually in effect: without any cloud key, speech stays on this Mac.
+    /// The mode actually in effect: without any cloud key, speech stays on this Mac (unless AssemblyAI is chosen with a key).
     public var effectiveTranscriptionMode: TranscriptionMode {
-        cloudTranscriptionProvider == nil ? .local : transcriptionMode
+        if transcriptionMode == .assemblyAI {
+            return hasAssemblyAiKey ? .assemblyAI : .local
+        }
+        return cloudTranscriptionProvider == nil ? .local : transcriptionMode
+    }
+
+    /// True when AssemblyAI is chosen and a key is saved.
+    public var usesAssemblyAiCommandStt: Bool {
+        transcriptionMode == .assemblyAI && hasAssemblyAiKey
     }
 
     private var replyHideTask: Task<Void, Never>?
@@ -1276,6 +1290,7 @@ public final class AppState: ObservableObject {
         self.useSpeakerVerification = defaults.object(forKey: "jarvis.useSpeakerVerification") as? Bool ?? false
         self.useSpeechEnhancement = defaults.object(forKey: "jarvis.useSpeechEnhancement") as? Bool ?? false
         self.transcriptionMode = TranscriptionMode(saved: defaults.string(forKey: TranscriptionMode.defaultsKey))
+        self.assemblyAiMode = AssemblyAIRealtime.Mode(rawValue: defaults.string(forKey: AssemblyAIRealtime.Mode.defaultsKey) ?? "") ?? .balanced
         self.pushToTalkTrigger = PushToTalkTrigger(rawValue: defaults.string(forKey: "jarvis.pushToTalkTrigger") ?? "") ?? .off
         self.pushToTalkMode = PushToTalkMode(rawValue: defaults.string(forKey: "jarvis.pushToTalkMode") ?? "") ?? .command
         self.enableSystemAudioEar = defaults.object(forKey: "jarvis.enableSystemAudioEar") as? Bool ?? false
@@ -1474,6 +1489,7 @@ public final class AppState: ObservableObject {
         hasJevKey = KeychainStore.exists(.jev)
         hasGeminiDecisionKey = KeychainStore.exists(.geminiDecision)
         hasGroqKey = KeychainStore.exists(.groq)
+        hasAssemblyAiKey = KeychainStore.exists(.assemblyAI)
     }
 
     /// What all the days that are kept cost.

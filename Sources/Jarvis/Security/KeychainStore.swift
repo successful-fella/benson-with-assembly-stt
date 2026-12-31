@@ -29,6 +29,8 @@ public enum KeychainStore {
         case deepSeek = "deepseek_api_key"
         case jev = "jev_api_key"
         case geminiDecision = "gemini_decision_api_key"
+        /// AssemblyAI STT 3.7 Realtime Agent.
+        case assemblyAI = "assemblyai_api_key"
         /// Saved by earlier versions; no longer shown in Settings. Only cloud transcription uses it, when no
         /// OpenRouter or OpenAI key is saved.
         case groq = "groq_api_key"

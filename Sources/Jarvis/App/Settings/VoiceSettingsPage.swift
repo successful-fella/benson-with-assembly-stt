@@ -10,11 +10,13 @@ struct VoiceSettingsPage: View {
 
     private enum Field: Hashable {
         case wakeWord
+        case assemblyAIKey
     }
 
     @FocusState private var focusedField: Field?
     @State private var showCustomWakeField = false
     @State private var customWakeWordDraft = ""
+    @State private var assemblyAiKeyInput = ""
     @State private var inputDevices: [AudioInputDeviceInfo] = []
     @State private var voiceIDSetup: VoiceIDSetup?
 
@@ -110,7 +112,7 @@ struct VoiceSettingsPage: View {
             } label: {
                 SettingLabel(
                     title: "Keep listening for",
-                    detail: "Counted from the last time you used \(AssistantName.current). After that, say its name again. \u{201C}Sleep\u{201D} ends it at once."
+                    detail: "After a command finishes, \(AssistantName.current) stops active listening and waits for its name or the talk shortcut again. This timeout only covers a wake with no follow-up. \u{201C}Sleep\u{201D} ends it at once."
                 )
             }
             .accessibilityLabel("Keep listening for")
@@ -196,12 +198,44 @@ struct VoiceSettingsPage: View {
                 Text(mode.title).tag(mode)
             }
         } label: {
-            SettingLabel(title: "Transcription", detail: appState.transcriptionMode.detail)
+            SettingLabel(title: "Speech model", detail: appState.transcriptionMode.detail)
         }
-        .accessibilityLabel("Transcription")
+        .accessibilityLabel("Speech model")
         .settingAnchor(SettingsIndex.transcription)
 
-        if appState.transcriptionMode.sendsAudio {
+        if appState.transcriptionMode == .assemblyAI {
+            Picker(selection: $appState.assemblyAiMode) {
+                ForEach(AssemblyAIRealtime.Mode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            } label: {
+                SettingLabel(title: "Mode", detail: appState.assemblyAiMode.detail)
+            }
+            .accessibilityLabel("AssemblyAI mode")
+
+            SettingsNote(text: "Automatic Language Detection is on (32 languages with native code-switching). The WebSocket opens only after wake or the talk shortcut, and closes when the job finishes.")
+
+            SettingsKeyRow(
+                title: "AssemblyAI",
+                detail: appState.hasAssemblyAiKey ? nil : "Required for AssemblyAI command transcription.",
+                detailTint: appState.hasAssemblyAiKey ? nil : .orange,
+                placeholder: "AssemblyAI API key",
+                isSaved: appState.hasAssemblyAiKey,
+                input: $assemblyAiKeyInput,
+                focus: $focusedField,
+                field: .assemblyAIKey,
+                onSave: {
+                    _ = KeychainStore.save(assemblyAiKeyInput, for: .assemblyAI)
+                    assemblyAiKeyInput = ""
+                    appState.refreshKeychainStatus()
+                },
+                onClear: {
+                    _ = KeychainStore.delete(.assemblyAI)
+                    assemblyAiKeyInput = ""
+                    appState.refreshKeychainStatus()
+                }
+            )
+        } else if appState.transcriptionMode.sendsAudio {
             if let provider = appState.cloudTranscriptionProvider {
                 if provider != .openRouter {
                     SettingsNote(text: "Uses your \(provider.label) key, because no OpenRouter key is saved.")

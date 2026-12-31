@@ -183,6 +183,8 @@ public enum TranscriptionMode: String, CaseIterable, Identifiable, Sendable {
     case local
     /// On this Mac first; speech the voice pack is unsure about also goes to the cloud.
     case hybrid
+    /// AssemblyAI STT 3.7 Realtime Agent: streaming multilingual commands after wake / shortcut.
+    case assemblyAI = "assemblyai"
 
     /// The saved choice. "cloud", which sent everything, is gone: whoever had it keeps the cloud for what is unclear.
     public init(saved: String?) {
@@ -193,8 +195,9 @@ public enum TranscriptionMode: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .local: return "On this Mac"
+        case .local: return "Local ASR"
         case .hybrid: return "Hybrid"
+        case .assemblyAI: return "AssemblyAI STT 3.7 Realtime Agent"
         }
     }
 
@@ -202,6 +205,8 @@ public enum TranscriptionMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .local: return "Free and private."
         case .hybrid: return "Sends only unclear speech to the cloud."
+        case .assemblyAI:
+            return "The most accurate model for voice agents, with built-in keyterm prompting, context carryover, and conversation memory. Supports 32 languages and Voice Focus."
         }
     }
 
