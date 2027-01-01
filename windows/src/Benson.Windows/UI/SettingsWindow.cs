@@ -169,6 +169,12 @@ public sealed partial class SettingsWindow : Wpf.Window, IDisposable
     private Wpf.FrameworkElement? _spentRow, _providerRow;
     private WpfControls.TextBlock? _spentText, _providerText;
     private WpfControls.ComboBox? _keepListeningCombo;
+    private WpfControls.ComboBox? _commandSttCombo;
+    private WpfControls.ComboBox? _assemblyAiModeCombo;
+    private Wpf.FrameworkElement? _assemblyAiModeRow;
+    private Wpf.FrameworkElement? _assemblyAiKeyRowHost;
+    private KeyRowControls? _assemblyAiKeyRow;
+    private WpfControls.TextBlock? _commandSttDetailText;
     private WpfControls.ComboBox? _personaCombo;
     private WpfControls.TextBox? _callMeBox;
     private readonly WpfControls.CheckBox _memoryToggle;
@@ -812,6 +818,11 @@ public sealed partial class SettingsWindow : Wpf.Window, IDisposable
             // More settings
             _chimesToggle.IsChecked = _appState.EnableChimes;
             if (_keepListeningCombo is { } keepCombo) SelectComboByTag(keepCombo, _appState.OpenMicMinutes);
+            if (_commandSttCombo is { } sttCombo) SelectComboByTag(sttCombo, _appState.CommandSttProvider);
+            if (_assemblyAiModeCombo is { } modeCombo) SelectComboByTag(modeCombo, _appState.AssemblyAiMode);
+            SyncCommandSttRows();
+            if (_assemblyAiKeyRow is { } assemblyKey)
+                UpdateKeyRow(assemblyKey, _appState.HasAssemblyAiKey, "AssemblyAI API key");
             if (_personaCombo is { } personaCombo) SelectComboByTag(personaCombo, _appState.Persona);
             if (_callMeBox is { IsKeyboardFocusWithin: false } nameBox) nameBox.Text = _appState.CallMe;
             SelectComboByTag(_pttTriggerCombo, _appState.PushToTalkTrigger);
@@ -909,9 +920,7 @@ public sealed partial class SettingsWindow : Wpf.Window, IDisposable
     }
 
     /// <summary>
-    /// Speech recognition picks itself: Earlybird hears the wake phrase and the voice pack (Parakeet) transcribes
-    /// commands; Windows Speech takes commands in a language the voice pack does not cover, or everything when the
-    /// Earlybird files are missing. This line only says which is in use.
+    /// Wake-word detection stays local. Commands use Local ASR (Parakeet / Windows Speech) or AssemblyAI when chosen.
     /// </summary>
     private void SyncSpeechStatus()
     {
@@ -921,7 +930,18 @@ public sealed partial class SettingsWindow : Wpf.Window, IDisposable
         bool downloading = _appState.IsParakeetDownloading || _appState.IsSileroVadDownloading;
         bool needsPack = AppState.NeedsVoicePack(_appState.NeedsParakeet, _appState.IsParakeetInstalled, _appState.IsSileroVadInstalled);
 
-        if (_appState.SttMode == STTProviderMode.WindowsLocal)
+        if (_appState.UsesAssemblyAiCommandStt)
+        {
+            _speechStatusText.Text =
+                $"Earlybird hears \"{_appState.WakeWord}\"; AssemblyAI STT 3.7 Realtime Agent writes commands ({_appState.AssemblyAiMode.DisplayName().ToLowerInvariant()}, auto language)";
+            _speechStatusText.Foreground = WpfHelpers.AccentGreenBrush;
+        }
+        else if (_appState.CommandSttProvider == CommandSttProvider.AssemblyAI && !_appState.HasAssemblyAiKey)
+        {
+            _speechStatusText.Text = "AssemblyAI selected — save an API key below to use it for commands";
+            _speechStatusText.Foreground = WpfHelpers.AccentAmberBrush;
+        }
+        else if (_appState.SttMode == STTProviderMode.WindowsLocal)
         {
             _speechStatusText.Text = "Windows Speech ($0 offline; the Earlybird files are missing)";
             _speechStatusText.Foreground = WpfHelpers.AccentAmberBrush;
@@ -951,13 +971,24 @@ public sealed partial class SettingsWindow : Wpf.Window, IDisposable
             _speechStatusText.Foreground = WpfHelpers.AccentBlueBrush;
         }
 
-        _addVoicePackBtn.Visibility = needsPack ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        _addVoicePackBtn.Visibility = needsPack && !_appState.UsesAssemblyAiCommandStt ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
         _addVoicePackBtn.IsEnabled = !downloading;
         _removeParakeetBtn.Visibility = _appState.IsParakeetInstalled && !_appState.IsParakeetDownloading ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
         _parakeetNoteText.Visibility = !string.IsNullOrWhiteSpace(_appState.ParakeetStatusNote) && !downloading
             ? Wpf.Visibility.Visible
             : Wpf.Visibility.Collapsed;
         _parakeetNoteText.Text = _appState.ParakeetStatusNote;
+    }
+
+    private void SyncCommandSttRows()
+    {
+        bool assembly = _appState.CommandSttProvider == CommandSttProvider.AssemblyAI;
+        if (_assemblyAiModeRow is { } modeRow)
+            modeRow.Visibility = assembly ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        if (_assemblyAiKeyRowHost is { } keyHost)
+            keyHost.Visibility = assembly ? Wpf.Visibility.Visible : Wpf.Visibility.Collapsed;
+        if (_commandSttDetailText is { } detail)
+            detail.Text = _appState.CommandSttProvider.Detail();
     }
 
     private static string LanguageName(string tag)
@@ -1560,8 +1591,88 @@ public sealed partial class SettingsWindow : Wpf.Window, IDisposable
         _keepListeningCombo = keepCombo;
         WpfControls.Grid.SetColumn(keepCombo, 1);
         keepRow.Children.Add(keepCombo);
-        keepRow.ToolTip = $"Counted from the last time you used {AssistantName.Current}. After that, say its name again. \"Sleep\" ends it at once.";
+        keepRow.ToolTip =
+            $"After a command finishes, {AssistantName.Current} stops active listening and waits for its name or the talk shortcut again. " +
+            "This timeout only covers a wake with no follow-up. \"Sleep\" ends it at once.";
         stack.Children.Add(keepRow);
+
+        // Speech model: Local ASR vs AssemblyAI STT 3.7 Realtime Agent
+        var sttRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 4) };
+        sttRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        sttRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        sttRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Speech model",
+            FontSize = 12,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var sttCombo = WpfHelpers.MakeDarkComboBox();
+        sttCombo.Width = 220;
+        foreach (CommandSttProvider provider in new[] { CommandSttProvider.Local, CommandSttProvider.AssemblyAI })
+            sttCombo.Items.Add(new WpfControls.ComboBoxItem { Content = provider.DisplayName(), Tag = provider });
+        SelectComboByTag(sttCombo, _appState.CommandSttProvider);
+        sttCombo.SelectionChanged += (_, _) =>
+        {
+            if (!_isSyncing && sttCombo.SelectedItem is WpfControls.ComboBoxItem { Tag: CommandSttProvider provider })
+            {
+                _appState.CommandSttProvider = provider;
+                SyncCommandSttRows();
+                SyncSpeechStatus();
+            }
+        };
+        _commandSttCombo = sttCombo;
+        WpfControls.Grid.SetColumn(sttCombo, 1);
+        sttRow.Children.Add(sttCombo);
+        stack.Children.Add(sttRow);
+
+        var sttDetail = new WpfControls.TextBlock
+        {
+            Text = _appState.CommandSttProvider.Detail(),
+            FontSize = 11,
+            Foreground = WpfHelpers.TextSecondaryBrush,
+            TextWrapping = Wpf.TextWrapping.Wrap,
+            Margin = new Wpf.Thickness(0, 0, 0, 7)
+        };
+        _commandSttDetailText = sttDetail;
+        stack.Children.Add(sttDetail);
+
+        var modeRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 7) };
+        modeRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = new Wpf.GridLength(1, Wpf.GridUnitType.Star) });
+        modeRow.ColumnDefinitions.Add(new WpfControls.ColumnDefinition { Width = Wpf.GridLength.Auto });
+        modeRow.Children.Add(new WpfControls.TextBlock
+        {
+            Text = "Mode",
+            FontSize = 12,
+            VerticalAlignment = Wpf.VerticalAlignment.Center
+        });
+        var modeCombo = WpfHelpers.MakeDarkComboBox();
+        modeCombo.Width = 160;
+        foreach (AssemblyAiRealtimeMode mode in new[]
+                 {
+                     AssemblyAiRealtimeMode.Balanced,
+                     AssemblyAiRealtimeMode.MinLatency,
+                     AssemblyAiRealtimeMode.MaxAccuracy
+                 })
+            modeCombo.Items.Add(new WpfControls.ComboBoxItem { Content = mode.DisplayName(), Tag = mode });
+        SelectComboByTag(modeCombo, _appState.AssemblyAiMode);
+        modeCombo.SelectionChanged += (_, _) =>
+        {
+            if (!_isSyncing && modeCombo.SelectedItem is WpfControls.ComboBoxItem { Tag: AssemblyAiRealtimeMode mode })
+                _appState.AssemblyAiMode = mode;
+        };
+        _assemblyAiModeCombo = modeCombo;
+        WpfControls.Grid.SetColumn(modeCombo, 1);
+        modeRow.Children.Add(modeCombo);
+        modeRow.ToolTip = "Automatic Language Detection is on (32 languages with native code-switching).";
+        _assemblyAiModeRow = modeRow;
+        stack.Children.Add(modeRow);
+
+        var assemblyKey = BuildKeyRow("AssemblyAI", SecretAccount.AssemblyAI, "AssemblyAI");
+        _assemblyAiKeyRow = assemblyKey;
+        _assemblyAiKeyRowHost = assemblyKey.Row;
+        assemblyKey.Row.Margin = new Wpf.Thickness(0, 0, 0, 8);
+        stack.Children.Add(assemblyKey.Row);
+        SyncCommandSttRows();
 
         // Live mic meter + last heard
         var micRow = new WpfControls.Grid { Margin = new Wpf.Thickness(0, 0, 0, 8) };

@@ -351,6 +351,18 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
         }
 
         if (e.PropertyName is nameof(AppState.Phase)
+            or nameof(AppState.IsWakeListeningEnabled)
+            or nameof(AppState.IsListeningPausedForLock)
+            or nameof(AppState.IsMuted)
+            or nameof(AppState.CommandSttProvider)
+            or nameof(AppState.HasAssemblyAiKey)
+            or nameof(AppState.UsesAssemblyAiCommandStt))
+        {
+            // AssemblyAI opens only during Push-to-Talk; confirmation / idle must keep it closed.
+            SyncAssemblyAiSession();
+        }
+
+        if (e.PropertyName is nameof(AppState.Phase)
             or nameof(AppState.IsSessionAwake)
             or nameof(AppState.IsWakeListeningEnabled)
             or nameof(AppState.IsListeningPausedForLock))
@@ -960,10 +972,37 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
         _appState.LiveStatusText = mode == PushToTalkMode.SmartDictation ? "Dictating" : "Listening";
         DispatchEvents(events);
+        if (WantsAssemblyAiCommandStt)
+            BeginAssemblyAiPushToTalk();
     }
 
     public void EndPushToTalkCapture()
     {
+        if (WantsAssemblyAiCommandStt)
+        {
+            bool active;
+            bool commandActive;
+            lock (_stateLock)
+            {
+                active = _capturedViaPushToTalk;
+                if (!active) return;
+                commandActive = _isCommandActive;
+                if (!commandActive)
+                    _capturedViaPushToTalk = false;
+            }
+            if (!commandActive)
+            {
+                // Do not nest _assemblyLock under _stateLock (event handlers lock assembly → state).
+                lock (_assemblyLock) _assemblyPttActive = false;
+                _ = CloseAssemblyAiSessionAsync();
+                ForceSleep();
+                return;
+            }
+            // AssemblyAI path: flush, ForceEndpoint, commit, close socket, sleep (no open-mic credits).
+            EndAssemblyAiPushToTalk();
+            return;
+        }
+
         lock (_stateLock)
         {
             if (!_capturedViaPushToTalk) return;
@@ -1210,6 +1249,10 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     public void ResetForConfirmation()
     {
+        // Confirmations always use local ASR — never keep or open an AssemblyAI session.
+        lock (_assemblyLock) _assemblyPttActive = false;
+        _ = CloseAssemblyAiSessionAsync();
+
         bool running;
         lock (_stateLock)
         {
@@ -1451,6 +1494,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             running = _isRunning;
         }
 
+        _ = CloseAssemblyAiSessionAsync();
         MarkCommandCommitted();
         _appState.IsSessionAwake = false;
         if (!_hasRunningTask() || _appState.Phase is JarvisPhase.Listening or JarvisPhase.Error)
@@ -1613,7 +1657,13 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
         }
         if (muted) return;
 
-        if (!usingEb && pcm16k.Length > 0)
+        bool assemblyOwnsCommands = SuppressesLocalCommandStt;
+        if (assemblyOwnsCommands && pcm16k.Length > 0)
+            FeedAssemblyAiPcm(pcm16k);
+
+        // While AssemblyAI owns awake command STT, do not feed Windows Speech for commands.
+        // Earlybird still runs only while sleeping (wake-word); see emitEarlybirdChunk below.
+        if (!usingEb && !assemblyOwnsCommands && pcm16k.Length > 0)
         {
             bool running;
             lock (_stateLock) running = _isRunning;
@@ -1810,7 +1860,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
         if (speechBegan) NoteSpeechBegan();
         bool afresh = emitLouderVoice is { } from && ListenAfreshFrom(from);
-        if (!afresh && emitEarlybirdChunk is { Length: > 0 })
+        // Awake + AssemblyAI: only AssemblyAI transcribes commands. Keep Earlybird PCM for wake while sleeping.
+        if (!afresh && emitEarlybirdChunk is { Length: > 0 } && !SuppressesLocalCommandStt)
         {
             _earlybird.FeedPcm16(emitEarlybirdChunk);
         }
@@ -1838,6 +1889,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     private void OnWindowsTranscriptReceived(string text, bool isFinal)
     {
+        if (SuppressesLocalCommandStt) return;
         lock (_stateLock)
         {
             if (!_isRunning || _usingEarlybird) return;
@@ -1874,6 +1926,9 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     internal void TakeLiveWords(EarlybirdUpdate update)
     {
+        // AssemblyAI owns command STT while awake — ignore Earlybird/Parakeet partials so they cannot double-fire.
+        if (SuppressesLocalCommandStt) return;
+
         lock (_stateLock)
         {
             // Also in the moment before that: a late word of the command would start one of its own, without any sound,
@@ -2078,6 +2133,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
     private void HandleAcousticSilence(int silenceMs)
     {
         MuteOnceSaid();
+        // AssemblyAI end-of-turn commits commands; local VAD silence must not race a parallel Earlybird commit.
+        if (SuppressesLocalCommandStt) return;
         string? warmupPartial = null;
         (string Partial, bool FromOpen)? draftRequest = null;
         bool commitNow = false;
@@ -2183,6 +2240,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     private void HandleTranscriptInternal(string fullText, bool isFinal)
     {
+        // Awake AssemblyAI sessions must not accept local Earlybird/Windows transcripts as commands.
+        if (SuppressesLocalCommandStt) return;
         var lower = fullText.ToLowerInvariant();
         var previewWords = fullText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var preview = previewWords.Length <= 8
@@ -3359,6 +3418,32 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             return;
         }
 
+        // AssemblyAI already produced an end-of-turn transcript: deliver it without local refine.
+        if (TakeAssemblyAiFinalTranscript() is { Length: > 0 } assemblyFinal)
+        {
+            if (fromOpenSession && VoiceTurnPolicy.IsTrivialOpenSessionNoise(assemblyFinal, wakeWord, isAnswer))
+            {
+                LogIgnored(TookItForNoise, shown);
+                ResetPhaseToSleepingIfIdle();
+                if (isRunning) BeginRecognitionSession();
+                return;
+            }
+            _appState.AppendLog($"STT (AssemblyAI): {assemblyFinal}");
+            lock (_stateLock) _lastCommittedWavData = wavForDecision;
+            DispatchFinalText(assemblyFinal, fromOpenSession, isAnswer, activePttMode, address);
+            if (isRunning) BeginRecognitionSession();
+            return;
+        }
+
+        // Awake AssemblyAI session: never fall through to Earlybird/Parakeet (duplicate garbled English).
+        if (SuppressesLocalCommandStt)
+        {
+            if (cmd.Length > 0) LogIgnored("AssemblyAI owns command STT", shown.Length > 0 ? shown : cmd);
+            ResetPhaseToSleepingIfIdle();
+            if (isRunning) BeginRecognitionSession();
+            return;
+        }
+
         if (usedEarlybird)
         {
             float cachedMinConf = cachedEarlybirdUpdate is { Words.Count: > 0 }
@@ -4203,6 +4288,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             BeginTranscriptLocked();
             ResetCaptureFieldsLocked();
         }
+        // Next AssemblyAI utterance in this awake session must stream and commit again.
+        ResetAssemblyAiTurnState();
 
         long? since = null;
         if (goesOn && usingEb)
@@ -4448,6 +4535,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             if (_disposed) return;
             _disposed = true;
         }
+        _ = CloseAssemblyAiSessionAsync();
         Stop();
     }
 }

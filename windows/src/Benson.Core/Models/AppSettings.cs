@@ -24,6 +24,13 @@ public sealed class AppSettings
     public string WakeWord { get; set; } = "benson";
     /// <summary>How long Benson keeps listening after it was last used: see <c>OpenMicWindow</c>.</summary>
     public int OpenMicMinutes { get; set; } = 5;
+    /// <summary>
+    /// Where voice commands are transcribed after wake word / shortcut. Local by default; AssemblyAI streams
+    /// only while a voice session is active and closes when the job finishes.
+    /// </summary>
+    public CommandSttProvider CommandSttProvider { get; set; } = CommandSttProvider.Local;
+    /// <summary>AssemblyAI Realtime Agent turn-detection preset (<c>balanced</c> by default).</summary>
+    public string AssemblyAiMode { get; set; } = "balanced";
     /// <summary>The name of a <c>Persona</c>. Kept as text, so a choice from a later version cannot spoil the file.</summary>
     public string Persona { get; set; } = "None";
     /// <summary>What Benson calls the person; empty for nothing.</summary>

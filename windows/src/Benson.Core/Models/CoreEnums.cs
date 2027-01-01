@@ -71,7 +71,7 @@ public enum PushToTalkMode
 /// <summary>
 /// The speech engine in use. Not a setting: Benson picks it (see <c>AppState.SttMode</c>). Earlybird hears the
 /// wake phrase and the Parakeet voice pack transcribes commands; the system engine is used only when the
-/// Earlybird weights are missing.
+/// Earlybird weights are missing. Cloud command STT is chosen separately via <see cref="CommandSttProvider"/>.
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum STTProviderMode
@@ -79,6 +79,19 @@ public enum STTProviderMode
     WindowsLocal,
     Earlybird,
     Parakeet
+}
+
+/// <summary>
+/// Where voice <em>commands</em> are transcribed after the wake word or talk shortcut. Wake-word detection
+/// stays local. AssemblyAI opens a v3 WebSocket only for the active voice session.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CommandSttProvider
+{
+    /// <summary>Parakeet / Windows Speech on this computer ($0).</summary>
+    Local,
+    /// <summary>AssemblyAI STT 3.7 Realtime Agent (streaming, multilingual).</summary>
+    AssemblyAI,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -177,6 +190,8 @@ public enum SecretAccount
     GeminiDecision,
     OpenRouter,
     DeepSeek,
+    /// <summary>AssemblyAI STT 3.7 Realtime Agent.</summary>
+    AssemblyAI,
     /// <summary>The tokens of "Continue with ChatGPT".</summary>
     ChatGPT,
     /// <summary>Benson's registration with the user's ChatGPT account.</summary>
@@ -263,6 +278,19 @@ public static class CoreEnumExtensions
         STTProviderMode.Earlybird => "Earlybird",
         STTProviderMode.Parakeet => "Parakeet",
         _ => mode.ToString()
+    };
+
+    public static string DisplayName(this CommandSttProvider provider) => provider switch
+    {
+        CommandSttProvider.AssemblyAI => "AssemblyAI STT 3.7 Realtime Agent",
+        _ => "Local ASR",
+    };
+
+    public static string Detail(this CommandSttProvider provider) => provider switch
+    {
+        CommandSttProvider.AssemblyAI =>
+            "The most accurate model for voice agents, with built-in keyterm prompting, context carryover, and conversation memory. Supports 32 languages and Voice Focus.",
+        _ => "Speech is recognized on this computer. Free and private.",
     };
 
     public static bool RequiresParakeet(this STTProviderMode mode) =>
@@ -494,6 +522,7 @@ public static class CoreEnumExtensions
         SecretAccount.Custom => "custom_api_key",
         SecretAccount.OpenRouter => "openrouter_api_key",
         SecretAccount.DeepSeek => "deepseek_api_key",
+        SecretAccount.AssemblyAI => "assemblyai_api_key",
         SecretAccount.Jev => "jev_api_key",
         SecretAccount.GeminiDecision => "gemini_decision_api_key",
         SecretAccount.ChatGPT => "chatgpt_credential",
