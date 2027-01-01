@@ -350,15 +350,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             MicrophoneIsWantedAgain();
         }
 
-        if (e.PropertyName == nameof(AppState.IsSessionAwake)
-            && _appState.IsSessionAwake
-            && WantsAssemblyAiCommandStt)
-        {
-            // Drop residual local wake-word audio so "Hey Benson" → "Heavens and" cannot fire as a follow-up.
-            ClearLocalCommandCaptureForAssemblyAi();
-        }
-
-        if (e.PropertyName is nameof(AppState.IsSessionAwake)
+        if (e.PropertyName is nameof(AppState.Phase)
             or nameof(AppState.IsWakeListeningEnabled)
             or nameof(AppState.IsListeningPausedForLock)
             or nameof(AppState.IsMuted)
@@ -366,6 +358,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             or nameof(AppState.HasAssemblyAiKey)
             or nameof(AppState.UsesAssemblyAiCommandStt))
         {
+            // AssemblyAI opens only during Push-to-Talk; confirmation / idle must keep it closed.
             SyncAssemblyAiSession();
         }
 
@@ -979,10 +972,37 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
         _appState.LiveStatusText = mode == PushToTalkMode.SmartDictation ? "Dictating" : "Listening";
         DispatchEvents(events);
+        if (WantsAssemblyAiCommandStt)
+            BeginAssemblyAiPushToTalk();
     }
 
     public void EndPushToTalkCapture()
     {
+        if (WantsAssemblyAiCommandStt)
+        {
+            bool active;
+            bool commandActive;
+            lock (_stateLock)
+            {
+                active = _capturedViaPushToTalk;
+                if (!active) return;
+                commandActive = _isCommandActive;
+                if (!commandActive)
+                    _capturedViaPushToTalk = false;
+            }
+            if (!commandActive)
+            {
+                // Do not nest _assemblyLock under _stateLock (event handlers lock assembly → state).
+                lock (_assemblyLock) _assemblyPttActive = false;
+                _ = CloseAssemblyAiSessionAsync();
+                ForceSleep();
+                return;
+            }
+            // AssemblyAI path: flush, ForceEndpoint, commit, close socket, sleep (no open-mic credits).
+            EndAssemblyAiPushToTalk();
+            return;
+        }
+
         lock (_stateLock)
         {
             if (!_capturedViaPushToTalk) return;
@@ -1229,6 +1249,10 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     public void ResetForConfirmation()
     {
+        // Confirmations always use local ASR — never keep or open an AssemblyAI session.
+        lock (_assemblyLock) _assemblyPttActive = false;
+        _ = CloseAssemblyAiSessionAsync();
+
         bool running;
         lock (_stateLock)
         {

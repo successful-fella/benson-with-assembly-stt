@@ -6,7 +6,7 @@ namespace Benson.Core.Networking;
 
 /// <summary>
 /// AssemblyAI STT 3.7 Realtime Agent over <c>wss://streaming.assemblyai.com/v3/ws</c>.
-/// Open only while a voice session is active; send <c>Terminate</c> and close as soon as the job ends.
+/// Open only while Push-to-Talk is held; send <c>ForceEndpoint</c> / <c>Terminate</c> and close on release.
 /// </summary>
 public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
 {
@@ -24,6 +24,7 @@ public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
     private readonly object _sendLock = new();
     private bool _connected;
     private bool _disposed;
+    private bool _connectedForTest;
 
     public AssemblyAiRealtimeClient(Func<ClientWebSocket>? socketFactory = null)
     {
@@ -42,7 +43,11 @@ public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
         }
     }
 
-    private bool _connectedForTest;
+    /// <summary>PCM chunks accepted while <see cref="MarkConnectedForTest"/> is active (unit tests).</summary>
+    internal List<byte[]> SentPcmForTest { get; } = [];
+
+    /// <summary>JSON text frames sent while <see cref="MarkConnectedForTest"/> is active (unit tests).</summary>
+    internal List<string> SentTextForTest { get; } = [];
 
     /// <summary>Marks the client connected without a live socket so unit tests can drive event/PCM paths.</summary>
     internal void MarkConnectedForTest()
@@ -109,6 +114,13 @@ public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(apiKey))
             throw new ArgumentException("AssemblyAI API key is required.", nameof(apiKey));
 
+        // Unit tests mark the client connected without a live socket.
+        lock (_sendLock)
+        {
+            if (_connectedForTest)
+                return;
+        }
+
         await DisconnectAsync().ConfigureAwait(false);
 
         var socket = _socketFactory?.Invoke() ?? new ClientWebSocket();
@@ -130,14 +142,19 @@ public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
 
     public async Task SendPcm16Async(ReadOnlyMemory<byte> pcmBytes, CancellationToken ct = default)
     {
-        ClientWebSocket socket;
+        if (pcmBytes.IsEmpty) return;
+        ClientWebSocket? socket = null;
         lock (_sendLock)
         {
+            if (_connectedForTest)
+            {
+                SentPcmForTest.Add(pcmBytes.ToArray());
+                return;
+            }
             if (!_connected || _socket is not { State: WebSocketState.Open } open)
                 return;
             socket = open;
         }
-        if (pcmBytes.IsEmpty) return;
         await socket.SendAsync(pcmBytes, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
     }
 
@@ -154,17 +171,29 @@ public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
         return SendPcm16Async(bytes, ct);
     }
 
-    public async Task TerminateAsync(CancellationToken ct = default)
+    /// <summary>Ends the current turn immediately so Push-to-Talk release gets a final transcript without waiting on silence.</summary>
+    public Task ForceEndpointAsync(CancellationToken ct = default) =>
+        SendTextAsync("""{"type":"ForceEndpoint"}""", ct);
+
+    public Task TerminateAsync(CancellationToken ct = default) =>
+        SendTextAsync("""{"type":"Terminate"}""", ct);
+
+    private async Task SendTextAsync(string json, CancellationToken ct)
     {
-        ClientWebSocket? socket;
+        ClientWebSocket? socket = null;
         lock (_sendLock)
         {
-            socket = _socket;
-            if (socket is not { State: WebSocketState.Open }) return;
+            if (_connectedForTest)
+            {
+                SentTextForTest.Add(json);
+                return;
+            }
+            if (_socket is not { State: WebSocketState.Open } open) return;
+            socket = open;
         }
         try
         {
-            byte[] payload = Encoding.UTF8.GetBytes("""{"type":"Terminate"}""");
+            byte[] payload = Encoding.UTF8.GetBytes(json);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(2));
             await socket.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, timeout.Token).ConfigureAwait(false);

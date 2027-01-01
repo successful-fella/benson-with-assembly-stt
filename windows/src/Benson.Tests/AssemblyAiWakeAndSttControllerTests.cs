@@ -8,7 +8,8 @@ using NUnit.Framework;
 namespace Benson.Tests;
 
 /// <summary>
-/// AssemblyAI awake-session regressions: multi-turn commit reset, local STT suppression, reconnect.
+/// AssemblyAI is Push-to-Talk only: open on press, buffer while connecting, commit+close on release.
+/// Confirmations stay on local ASR with AssemblyAI closed.
 /// </summary>
 [TestFixture]
 public sealed class AssemblyAiWakeAndSttControllerTests
@@ -19,11 +20,10 @@ public sealed class AssemblyAiWakeAndSttControllerTests
         public AppState State { get; }
         public WakeAndSttController Voice { get; }
         public List<string> Commands { get; } = [];
-        public List<string> Steering { get; } = [];
 
-        public Rig()
+        public Rig(bool startAwake = false)
         {
-            _dir = Path.Combine(Path.GetTempPath(), $"benson-assembly-wake-{Guid.NewGuid():N}");
+            _dir = Path.Combine(Path.GetTempPath(), $"benson-assembly-ptt-{Guid.NewGuid():N}");
             Directory.CreateDirectory(_dir);
             var secrets = new InMemorySecretStore();
             Assert.That(secrets.Save("test-assembly-key", SecretAccount.AssemblyAI), Is.True);
@@ -37,6 +37,7 @@ public sealed class AssemblyAiWakeAndSttControllerTests
                 EnableChimes = false,
                 CommandSttProvider = CommandSttProvider.AssemblyAI,
                 AssemblyAiMode = AssemblyAiRealtimeMode.Balanced,
+                PushToTalkMode = PushToTalkMode.Command,
             };
             State.RefreshSecretStatus();
             Assert.That(State.UsesAssemblyAiCommandStt, Is.True);
@@ -51,15 +52,9 @@ public sealed class AssemblyAiWakeAndSttControllerTests
                 new VoiceTurnPolicyTests.FakeSoundCuePlayer(),
                 hasRunningTask: () => false);
             Voice.CommandCommitted += (cmd, _) => Commands.Add(cmd);
-            Voice.SteeringNoteReceived += (cmd, _) => Steering.Add(cmd);
             Voice.Start();
-            State.IsSessionAwake = true;
-            Voice.AttachAssemblyAiClientForTest(new AssemblyAiRealtimeClient());
+            if (startAwake) State.IsSessionAwake = true;
         }
-
-        public void EndOfTurn(string transcript) =>
-            Voice.RaiseAssemblyAiEventForTest(new AssemblyAiSessionEvent(
-                AssemblyAiEventKind.Turn, Transcript: transcript, EndOfTurn: true));
 
         public void Dispose()
         {
@@ -69,76 +64,171 @@ public sealed class AssemblyAiWakeAndSttControllerTests
     }
 
     [Test]
-    public void MultiTurnAwakeSession_ResetsTurnCommittedAndCommitsBothUtterances()
+    public void AwakeWithoutPtt_DoesNotOpenAssemblyAi()
     {
-        using var rig = new Rig();
-        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.True);
-
-        rig.EndOfTurn("Can you move to desktop?");
-        Assert.That(rig.Commands, Is.EqualTo(new[] { "Can you move to desktop?" }));
-        Assert.That(rig.Voice.AssemblyAiTurnCommittedForTest, Is.False, "turn flag must reset after commit");
-
-        // PCM must be accepted again after the first turn (would no-op if _assemblyTurnCommitted stayed true).
-        var pcm = new short[AssemblyAiRealtimeClient.RecommendedChunkSamples];
-        for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(i % 200);
-        Assert.DoesNotThrow(() => rig.Voice.FeedAssemblyAiPcmForTest(pcm));
-
-        rig.EndOfTurn("Desktop पे जाओ।");
-        Assert.That(rig.Commands, Is.EqualTo(new[] { "Can you move to desktop?", "Desktop पे जाओ।" }));
-        Assert.That(rig.Voice.AssemblyAiTurnCommittedForTest, Is.False);
-    }
-
-    [Test]
-    public void LocalEarlybirdDoesNotCommitWhileAssemblyAiOwnsAwakeSession()
-    {
-        using var rig = new Rig();
+        using var rig = new Rig(startAwake: true);
         Assert.That(rig.State.IsSessionAwake, Is.True);
-        Assert.That(rig.State.UsesAssemblyAiCommandStt, Is.True);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.False);
 
-        // Garbled local wake residual / parallel Earlybird must be ignored.
-        rig.Voice.HandleTranscriptForTest("Heavens and", isFinal: true);
-        rig.Voice.HandleTranscriptForTest("Hey, Rensselaer", isFinal: true);
-        Assert.That(rig.Commands, Is.Empty);
-
-        rig.EndOfTurn("नहीं, मेरा मतलब है कि सब चीजें मिनिमाइज करके डेक्सटॉप पर जाओ।");
-        Assert.That(rig.Commands, Has.Count.EqualTo(1));
-        Assert.That(rig.Commands[0], Does.Contain("डेक्सटॉप"));
-
-        // Still ignored after an AssemblyAI commit in the same awake session.
-        rig.Voice.HandleTranscriptForTest("Media vazari here.", isFinal: true);
-        Assert.That(rig.Commands, Has.Count.EqualTo(1));
+        // Local open-mic text must not be blocked when AssemblyAI is not on PTT.
+        rig.Voice.HandleTranscriptForTest("Benson, open notepad", isFinal: true);
+        Assert.That(rig.Commands, Is.Not.Empty);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
     }
 
     [Test]
-    public async Task TerminationWhileAwake_ReconnectsAssemblyAiSession()
+    public async Task PushToTalk_OpensAssemblyAiOnlyWhileHeld_ThenClosesAfterCommit()
     {
         using var rig = new Rig();
-        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.True);
-
-        // Closing the attached client simulates a server Termination leaving IsConnected false;
-        // the controller should schedule a reconnect while still awake.
-        var first = new AssemblyAiRealtimeClient();
-        first.MarkConnectedForTest();
-        rig.Voice.AttachAssemblyAiClientForTest(first);
-
-        var reconnects = 0;
+        AssemblyAiRealtimeClient? live = null;
         rig.Voice.AssemblyClientFactory = () =>
         {
-            Interlocked.Increment(ref reconnects);
-            var next = new AssemblyAiRealtimeClient();
-            next.MarkConnectedForTest();
-            // ConnectAsync would fail without a socket; EnsureAssemblyAiSessionAsync catches and may retry.
-            // For this test we only need the factory to be invoked after Termination scheduling.
-            return next;
+            live = new AssemblyAiRealtimeClient();
+            live.MarkConnectedForTest();
+            return live;
         };
 
-        // Force Disconnect so IsConnected becomes false, then raise Termination to schedule reconnect.
-        await first.DisposeAsync();
-        rig.Voice.RaiseAssemblyAiEventForTest(new AssemblyAiSessionEvent(AssemblyAiEventKind.Termination));
-
-        // Reconnect uses a short backoff (~350ms) then EnsureAssemblyAiSessionAsync.
-        await Task.Delay(800);
-        Assert.That(reconnects, Is.GreaterThanOrEqualTo(1), "should attempt reconnect while still awake");
+        // Press PTT: session becomes awake and AssemblyAI connects (test client skips real WS).
+        rig.Voice.BeginPushToTalkCapture();
         Assert.That(rig.State.IsSessionAwake, Is.True);
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.True);
+
+        for (int i = 0; i < 40 && !rig.Voice.IsAssemblyAiSessionOpen; i++)
+            await Task.Delay(25);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.True);
+        Assert.That(live, Is.Not.Null);
+
+        // Local Earlybird must not race while PTT + AssemblyAI is active.
+        rig.Voice.HandleTranscriptForTest("Heavens and", isFinal: true);
+        Assert.That(rig.Commands, Is.Empty);
+
+        // Release: ForceEndpoint + final turn → commit → close → sleep.
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(40);
+            rig.Voice.RaiseAssemblyAiEventForTest(new AssemblyAiSessionEvent(
+                AssemblyAiEventKind.Turn, Transcript: "Desktop pe jao", EndOfTurn: true));
+        });
+        rig.Voice.EndPushToTalkCapture();
+        await release;
+        for (int i = 0; i < 40 && rig.Voice.IsAssemblyAiSessionOpen; i++)
+            await Task.Delay(25);
+
+        Assert.That(rig.Commands, Has.Some.Contain("Desktop").IgnoreCase);
+        Assert.That(live!.SentTextForTest.Any(t => t.Contains("ForceEndpoint", StringComparison.Ordinal)), Is.True);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False, "AssemblyAI must close after PTT");
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.False);
+        Assert.That(rig.State.IsSessionAwake, Is.False, "must stop listening until next PTT");
+    }
+
+    [Test]
+    public async Task ConnectingPtt_BuffersPcmUntilConnected_ThenFlushes()
+    {
+        using var rig = new Rig();
+        // Skip EnsureAssemblyAiSessionAsync's real connect: arm connecting state directly.
+        rig.Voice.AssemblyClientFactory = () =>
+        {
+            var stub = new AssemblyAiRealtimeClient();
+            stub.MarkConnectedForTest();
+            return stub;
+        };
+        // Begin would start Ensure; instead mark connecting without completing connect.
+        var client = new AssemblyAiRealtimeClient();
+        rig.Voice.AttachAssemblyAiClientForTest(client, pttActive: true);
+        // Re-enter connecting so PCM buffers instead of streaming.
+        var connecting = rig.Voice.MarkAssemblyAiConnectingForTest();
+        Assert.That(connecting, Is.SameAs(client));
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.True);
+
+        var pcm = new short[400]; // 25 ms
+        for (int i = 0; i < pcm.Length; i++) pcm[i] = (short)(i + 1);
+        rig.Voice.FeedAssemblyAiPcmForTest(pcm);
+        Assert.That(rig.Voice.AssemblyAiConnectBufferBytesForTest, Is.EqualTo(pcm.Length * 2));
+        Assert.That(client.SentPcmForTest, Is.Empty, "must not stream while Connecting");
+
+        await rig.Voice.CompleteAssemblyAiConnectForTestAsync();
+        Assert.That(rig.Voice.AssemblyAiConnectBufferBytesForTest, Is.EqualTo(0));
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.True);
+        Assert.That(client.SentPcmForTest.Sum(c => c.Length), Is.EqualTo(pcm.Length * 2),
+            "buffered PCM must flush once connected");
+    }
+
+    [Test]
+    public async Task PttRelease_UsesPartialWhenEndOfTurnIsLate()
+    {
+        using var rig = new Rig();
+        AssemblyAiRealtimeClient? live = null;
+        rig.Voice.AssemblyClientFactory = () =>
+        {
+            live = new AssemblyAiRealtimeClient();
+            live.MarkConnectedForTest();
+            return live;
+        };
+
+        rig.Voice.BeginPushToTalkCapture();
+        for (int i = 0; i < 40 && !rig.Voice.IsAssemblyAiSessionOpen; i++)
+            await Task.Delay(25);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.True);
+
+        // Partial only (no end_of_turn yet) — release should still commit via ForceEndpoint grace / partial fallback.
+        rig.Voice.RaiseAssemblyAiEventForTest(new AssemblyAiSessionEvent(
+            AssemblyAiEventKind.Turn, Transcript: "open telegram", EndOfTurn: false));
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(80);
+            rig.Voice.RaiseAssemblyAiEventForTest(new AssemblyAiSessionEvent(
+                AssemblyAiEventKind.Turn, Transcript: "open telegram", EndOfTurn: true));
+        });
+
+        rig.Voice.EndPushToTalkCapture();
+        for (int i = 0; i < 50 && (rig.Commands.Count == 0 || rig.Voice.IsAssemblyAiSessionOpen); i++)
+            await Task.Delay(40);
+
+        Assert.That(rig.Commands, Has.Some.Contain("telegram").IgnoreCase);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
+        Assert.That(rig.State.IsSessionAwake, Is.False);
+        Assert.That(live, Is.Not.Null);
+        Assert.That(live!.SentTextForTest.Any(t => t.Contains("ForceEndpoint", StringComparison.Ordinal)), Is.True);
+    }
+
+    [Test]
+    public void ConfirmationPrompt_UsesLocalAsr_AndDoesNotOpenAssemblyAi()
+    {
+        using var rig = new Rig(startAwake: true);
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
+
+        // Simulate an active confirmation card (local yes/no path).
+        rig.State.PendingConfirmation = new PendingConfirmation(
+            Summary: "Send message?",
+            Reason: "Send to Preet",
+            CommandPreview: "send");
+        rig.State.Phase = JarvisPhase.Confirming;
+        rig.Voice.ResetForConfirmation();
+
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.False);
+
+        // Local confirmation speech must still be accepted (not suppressed by AssemblyAI ownership).
+        Assert.DoesNotThrow(() => rig.Voice.HandleTranscriptForTest("yes", isFinal: true));
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
+
+        // Even if PTT was pressed, entering confirmation closes AssemblyAI and clears PTT ownership.
+        AssemblyAiRealtimeClient? live = null;
+        rig.Voice.AssemblyClientFactory = () =>
+        {
+            live = new AssemblyAiRealtimeClient();
+            live.MarkConnectedForTest();
+            return live;
+        };
+        rig.State.Phase = JarvisPhase.Listening;
+        rig.Voice.BeginPushToTalkCapture();
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.True);
+
+        rig.State.Phase = JarvisPhase.Confirming;
+        rig.Voice.ResetForConfirmation();
+        Assert.That(rig.Voice.IsAssemblyAiSessionOpen, Is.False);
+        Assert.That(rig.Voice.AssemblyAiPttActiveForTest, Is.False);
     }
 }

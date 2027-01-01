@@ -6,72 +6,202 @@ namespace Benson.Core.Audio;
 
 public sealed partial class WakeAndSttController
 {
+    /// <summary>~500 ms of 16-bit mono PCM at 16 kHz while the WebSocket is still connecting.</summary>
+    private const int AssemblyAiConnectBufferMaxBytes = 16_000; // 500 ms * 16 kHz * 2 bytes
+
+    /// <summary>Grace window after PTT release to wait for <c>end_of_turn</c> after <c>ForceEndpoint</c>.</summary>
+    private static readonly TimeSpan AssemblyAiPttReleaseGrace = TimeSpan.FromMilliseconds(1_200);
+
     private readonly object _assemblyLock = new();
     private AssemblyAiRealtimeClient? _assemblyClient;
     private CancellationTokenSource? _assemblyConnectCts;
     private readonly List<byte> _assemblyPcmScratch = new(AssemblyAiRealtimeClient.RecommendedChunkSamples * 2 * 2);
+    private readonly List<byte> _assemblyConnectBuffer = new(AssemblyAiConnectBufferMaxBytes);
     private string _assemblyPartial = string.Empty;
     private bool _assemblyTurnCommitted;
     /// <summary>Final end-of-turn text from AssemblyAI; CommitCommand delivers it without local refine.</summary>
     private string? _assemblyFinalTranscript;
     private int _assemblySessionGeneration;
-    private int _assemblyReconnectGeneration;
     private bool _assemblyConnecting;
+    private bool _assemblyPttActive;
+    private TaskCompletionSource<bool>? _assemblyEndOfTurnSignal;
+    private int _assemblyPttFinalizeGate;
 
     /// <summary>Tests inject a client factory; production builds a live WebSocket client.</summary>
     internal Func<AssemblyAiRealtimeClient>? AssemblyClientFactory { get; set; }
 
-    /// <summary>True while an AssemblyAI v3 socket is open for the active voice session.</summary>
+    /// <summary>True while an AssemblyAI v3 socket is open for the active Push-to-Talk hold.</summary>
     internal bool IsAssemblyAiSessionOpen
     {
         get { lock (_assemblyLock) return _assemblyClient?.IsConnected == true; }
     }
 
-    /// <summary>True after an end-of-turn was accepted and before the turn state is reset for the next utterance.</summary>
+    /// <summary>True after an end-of-turn was accepted and before the turn state is reset.</summary>
     internal bool AssemblyAiTurnCommittedForTest
     {
         get { lock (_assemblyLock) return _assemblyTurnCommitted; }
     }
 
+    /// <summary>Bytes buffered while the AssemblyAI socket was still connecting (unit tests).</summary>
+    internal int AssemblyAiConnectBufferBytesForTest
+    {
+        get { lock (_assemblyLock) return _assemblyConnectBuffer.Count; }
+    }
+
     private bool WantsAssemblyAiCommandStt => _appState.UsesAssemblyAiCommandStt;
 
     /// <summary>
-    /// While awake with AssemblyAI chosen, local Earlybird/Parakeet must not capture or commit commands.
-    /// Wake-word detection stays local only when the session is sleeping.
+    /// While Push-to-Talk + AssemblyAI is active, local Earlybird/Parakeet must not capture or commit commands.
+    /// Confirmation prompts and idle/wake listening stay on local ASR (AssemblyAI stays closed).
     /// </summary>
-    private bool SuppressesLocalCommandStt =>
-        WantsAssemblyAiCommandStt && _appState.IsSessionAwake;
-
-    /// <summary>AssemblyAI owns command STT for this awake session (connected or still connecting).</summary>
-    private bool AssemblyAiCommandCaptureActive
+    private bool SuppressesLocalCommandStt
     {
         get
         {
-            if (!SuppressesLocalCommandStt) return false;
-            lock (_assemblyLock) return _assemblyConnecting || _assemblyClient is not null;
+            if (!WantsAssemblyAiCommandStt) return false;
+            if (_appState.Phase == JarvisPhase.Confirming) return false;
+            lock (_assemblyLock) return _assemblyPttActive;
         }
     }
 
+    private bool IsAssemblyAiPushToTalkActive
+    {
+        get { lock (_assemblyLock) return _assemblyPttActive; }
+    }
+
+    /// <summary>
+    /// AssemblyAI opens only for Push-to-Talk — never for open-mic / wake / idle / confirmation.
+    /// </summary>
     private void SyncAssemblyAiSession()
     {
         if (_disposed) return;
-        bool want = WantsAssemblyAiCommandStt && _appState.IsSessionAwake && _appState.IsWakeListeningEnabled &&
-                    !_appState.IsListeningPausedForLock && !_appState.IsMuted;
-        if (want) _ = EnsureAssemblyAiSessionAsync();
-        else _ = CloseAssemblyAiSessionAsync();
+        bool wantPtt;
+        lock (_stateLock) wantPtt = _capturedViaPushToTalk;
+        bool want = WantsAssemblyAiCommandStt
+                    && wantPtt
+                    && _appState.IsWakeListeningEnabled
+                    && !_appState.IsListeningPausedForLock
+                    && !_appState.IsMuted
+                    && _appState.Phase != JarvisPhase.Confirming;
+        if (!want)
+            _ = CloseAssemblyAiSessionAsync();
+    }
+
+    private void BeginAssemblyAiPushToTalk()
+    {
+        if (!WantsAssemblyAiCommandStt || _disposed) return;
+        if (_appState.Phase == JarvisPhase.Confirming) return;
+        lock (_assemblyLock)
+        {
+            _assemblyPttActive = true;
+            Interlocked.Exchange(ref _assemblyPttFinalizeGate, 0);
+            _assemblyEndOfTurnSignal = null;
+            _assemblyConnectBuffer.Clear();
+            ResetAssemblyAiTurnStateLocked();
+            _assemblyPcmScratch.Clear();
+        }
+        ClearLocalCommandCaptureForAssemblyAi();
+        _ = EnsureAssemblyAiSessionAsync();
+    }
+
+    private void EndAssemblyAiPushToTalk()
+    {
+        if (!WantsAssemblyAiCommandStt) return;
+        // Serialize release finalization; Begin may have already been called again only after sleep.
+        if (Interlocked.CompareExchange(ref _assemblyPttFinalizeGate, 1, 0) != 0) return;
+        _ = FinalizeAssemblyAiPushToTalkAsync();
+    }
+
+    private async Task FinalizeAssemblyAiPushToTalkAsync()
+    {
+        try
+        {
+            // If the socket is still connecting, wait briefly so the connect buffer can flush first.
+            var connectDeadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(500);
+            while (DateTime.UtcNow < connectDeadline)
+            {
+                bool connecting;
+                lock (_assemblyLock) connecting = _assemblyConnecting && _assemblyClient?.IsConnected != true;
+                if (!connecting) break;
+                try { await Task.Delay(20).ConfigureAwait(false); } catch { break; }
+            }
+
+            // Flush remaining scratch + any connect buffer, then force the turn to end.
+            await FlushAssemblyAiPcmAsync(forceAll: true).ConfigureAwait(false);
+            AssemblyAiRealtimeClient? client;
+            TaskCompletionSource<bool> signal;
+            lock (_assemblyLock)
+            {
+                client = _assemblyClient;
+                signal = _assemblyEndOfTurnSignal ?? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _assemblyEndOfTurnSignal = signal;
+            }
+
+            if (client is not null)
+            {
+                try { await client.ForceEndpointAsync().ConfigureAwait(false); }
+                catch { }
+            }
+
+            // Wait briefly for end_of_turn; fall back to the latest non-empty partial.
+            try
+            {
+                using var timeout = new CancellationTokenSource(AssemblyAiPttReleaseGrace);
+                await signal.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (TimeoutException) { }
+
+            string? finalText;
+            lock (_assemblyLock)
+            {
+                finalText = _assemblyFinalTranscript;
+                if (string.IsNullOrWhiteSpace(finalText))
+                    finalText = string.IsNullOrWhiteSpace(_assemblyPartial) ? null : _assemblyPartial.Trim();
+                if (!string.IsNullOrWhiteSpace(finalText))
+                    _assemblyFinalTranscript = CloudSttClient.CleanCloudTranscript(finalText, _appState.WakeWord);
+            }
+
+            bool hasText;
+            lock (_stateLock)
+            {
+                hasText = !string.IsNullOrWhiteSpace(_assemblyFinalTranscript) || _latestCommandText.Length > 0;
+                if (!string.IsNullOrWhiteSpace(_assemblyFinalTranscript) && _latestCommandText.Length == 0)
+                    _latestCommandText = _assemblyFinalTranscript!;
+            }
+
+            if (hasText)
+                CommitCommand();
+            else
+            {
+                lock (_stateLock)
+                {
+                    _capturedViaPushToTalk = false;
+                    ResetCaptureFieldsLocked();
+                }
+            }
+        }
+        finally
+        {
+            lock (_assemblyLock) _assemblyPttActive = false;
+            await CloseAssemblyAiSessionAsync().ConfigureAwait(false);
+            // Stop open-mic listening until the next Push-to-Talk hold (no AssemblyAI credits while idle).
+            ForceSleep();
+        }
     }
 
     private async Task EnsureAssemblyAiSessionAsync()
     {
         string? apiKey = _appState.AssemblyAiApiKey;
         if (string.IsNullOrWhiteSpace(apiKey)) return;
+        if (!IsAssemblyAiPushToTalkActive) return;
 
         AssemblyAiRealtimeClient client;
         CancellationTokenSource cts;
         int generation;
         lock (_assemblyLock)
         {
-            if (_disposed) return;
+            if (_disposed || !_assemblyPttActive) return;
             if (_assemblyClient?.IsConnected == true) return;
             _assemblyConnectCts?.Cancel();
             _assemblyConnectCts?.Dispose();
@@ -91,17 +221,23 @@ public sealed partial class WakeAndSttController
         try
         {
             await client.ConnectAsync(apiKey, _appState.AssemblyAiMode, cts.Token).ConfigureAwait(false);
+            byte[]? buffered;
             lock (_assemblyLock)
             {
-                if (generation != _assemblySessionGeneration || _disposed)
+                if (generation != _assemblySessionGeneration || _disposed || !_assemblyPttActive)
                 {
                     _assemblyConnecting = false;
                     _ = client.DisposeAsync().AsTask();
                     return;
                 }
                 _assemblyConnecting = false;
+                buffered = _assemblyConnectBuffer.Count > 0 ? _assemblyConnectBuffer.ToArray() : null;
+                _assemblyConnectBuffer.Clear();
             }
-            _appState.AppendLog("AssemblyAI STT 3.7 Realtime Agent: session open");
+            _appState.AppendLog("AssemblyAI STT 3.7 Realtime Agent: session open (Push-to-Talk)");
+            if (buffered is { Length: > 0 })
+                await client.SendPcm16Async(buffered).ConfigureAwait(false);
+            FlushAssemblyAiPcmLocked(forceAll: false);
         }
         catch (OperationCanceledException)
         {
@@ -112,7 +248,6 @@ public sealed partial class WakeAndSttController
             lock (_assemblyLock) if (generation == _assemblySessionGeneration) _assemblyConnecting = false;
             _appState.AppendLog($"AssemblyAI connect failed: {ex.Message}");
             await CloseAssemblyAiSessionAsync().ConfigureAwait(false);
-            ScheduleAssemblyAiReconnect(reason: "connect-failed");
         }
     }
 
@@ -127,9 +262,11 @@ public sealed partial class WakeAndSttController
             _assemblyClient = null;
             _assemblyConnectCts = null;
             _assemblyConnecting = false;
+            _assemblyConnectBuffer.Clear();
             ResetAssemblyAiTurnStateLocked();
             _assemblyPcmScratch.Clear();
             _assemblySessionGeneration++;
+            _assemblyEndOfTurnSignal = null;
         }
         try { cts?.Cancel(); } catch { }
         try { cts?.Dispose(); } catch { }
@@ -147,7 +284,6 @@ public sealed partial class WakeAndSttController
         _assemblyFinalTranscript = null;
     }
 
-    /// <summary>After a committed AssemblyAI turn (or a fresh recognition session), accept the next utterance.</summary>
     private void ResetAssemblyAiTurnState()
     {
         lock (_assemblyLock) ResetAssemblyAiTurnStateLocked();
@@ -156,32 +292,82 @@ public sealed partial class WakeAndSttController
     private void FeedAssemblyAiPcm(ReadOnlySpan<short> pcm16k)
     {
         if (pcm16k.IsEmpty) return;
-        AssemblyAiRealtimeClient? client;
+        if (!IsAssemblyAiPushToTalkActive) return;
+
+        AssemblyAiRealtimeClient? client = null;
         byte[]? toSend = null;
         lock (_assemblyLock)
         {
-            client = _assemblyClient;
-            if (client is null || !client.IsConnected || _assemblyTurnCommitted) return;
+            if (!_assemblyPttActive || _assemblyTurnCommitted) return;
+
             for (int i = 0; i < pcm16k.Length; i++)
             {
                 short s = pcm16k[i];
-                _assemblyPcmScratch.Add((byte)s);
-                _assemblyPcmScratch.Add((byte)(s >> 8));
+                byte lo = (byte)s;
+                byte hi = (byte)(s >> 8);
+                if (_assemblyConnecting || _assemblyClient?.IsConnected != true)
+                {
+                    if (_assemblyConnectBuffer.Count < AssemblyAiConnectBufferMaxBytes)
+                    {
+                        _assemblyConnectBuffer.Add(lo);
+                        if (_assemblyConnectBuffer.Count < AssemblyAiConnectBufferMaxBytes)
+                            _assemblyConnectBuffer.Add(hi);
+                    }
+                    continue;
+                }
+
+                _assemblyPcmScratch.Add(lo);
+                _assemblyPcmScratch.Add(hi);
             }
+
+            client = _assemblyClient;
             int wantBytes = AssemblyAiRealtimeClient.RecommendedChunkSamples * 2;
-            if (_assemblyPcmScratch.Count < wantBytes) return;
-            toSend = _assemblyPcmScratch.ToArray();
-            _assemblyPcmScratch.Clear();
+            if (client?.IsConnected == true && _assemblyPcmScratch.Count >= wantBytes)
+            {
+                toSend = _assemblyPcmScratch.ToArray();
+                _assemblyPcmScratch.Clear();
+            }
         }
-        if (client is null || toSend is null) return;
-        _ = client.SendPcm16Async(toSend);
+        if (client is not null && toSend is not null)
+            _ = client.SendPcm16Async(toSend);
     }
 
-    private void OnAssemblyAiFault(string message)
+    private void FlushAssemblyAiPcmLocked(bool forceAll) =>
+        _ = FlushAssemblyAiPcmAsync(forceAll);
+
+    private async Task FlushAssemblyAiPcmAsync(bool forceAll)
     {
-        _appState.AppendLog($"AssemblyAI fault: {message}");
-        ScheduleAssemblyAiReconnect(reason: "fault");
+        AssemblyAiRealtimeClient? client;
+        byte[]? connect;
+        byte[]? scratch;
+        lock (_assemblyLock)
+        {
+            client = _assemblyClient;
+            if (client?.IsConnected != true) return;
+            connect = _assemblyConnectBuffer.Count > 0 ? _assemblyConnectBuffer.ToArray() : null;
+            _assemblyConnectBuffer.Clear();
+            if (_assemblyPcmScratch.Count == 0)
+                scratch = null;
+            else if (!forceAll && _assemblyPcmScratch.Count < AssemblyAiRealtimeClient.RecommendedChunkSamples * 2)
+                scratch = null;
+            else
+            {
+                scratch = _assemblyPcmScratch.ToArray();
+                _assemblyPcmScratch.Clear();
+            }
+        }
+        if (connect is { Length: > 0 })
+        {
+            try { await client.SendPcm16Async(connect).ConfigureAwait(false); } catch { }
+        }
+        if (scratch is { Length: > 0 })
+        {
+            try { await client.SendPcm16Async(scratch).ConfigureAwait(false); } catch { }
+        }
     }
+
+    private void OnAssemblyAiFault(string message) =>
+        _appState.AppendLog($"AssemblyAI fault: {message}");
 
     private void OnAssemblyAiEvent(AssemblyAiSessionEvent ev)
     {
@@ -197,97 +383,43 @@ public sealed partial class WakeAndSttController
                 break;
             case AssemblyAiEventKind.Termination:
                 _appState.AppendLog("AssemblyAI STT 3.7 Realtime Agent: session terminated");
-                ScheduleAssemblyAiReconnect(reason: "termination");
                 break;
         }
-    }
-
-    private bool StillWantsAssemblyAiSession() =>
-        !_disposed
-        && WantsAssemblyAiCommandStt
-        && _appState.IsSessionAwake
-        && _appState.IsWakeListeningEnabled
-        && !_appState.IsListeningPausedForLock
-        && !_appState.IsMuted;
-
-    private void ScheduleAssemblyAiReconnect(string reason)
-    {
-        if (!StillWantsAssemblyAiSession()) return;
-        int generation = Interlocked.Increment(ref _assemblyReconnectGeneration);
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(350).ConfigureAwait(false);
-                if (generation != _assemblyReconnectGeneration) return;
-                if (!StillWantsAssemblyAiSession()) return;
-                await CloseAssemblyAiSessionAsync().ConfigureAwait(false);
-                if (generation != _assemblyReconnectGeneration) return;
-                if (!StillWantsAssemblyAiSession()) return;
-                _appState.AppendLog($"AssemblyAI reconnecting after {reason}");
-                await EnsureAssemblyAiSessionAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _appState.AppendLog($"AssemblyAI reconnect failed: {ex.Message}");
-            }
-        });
     }
 
     private void HandleAssemblyAiTurn(AssemblyAiSessionEvent ev)
     {
         string transcript = (ev.Transcript ?? string.Empty).Trim();
-        if (transcript.Length == 0) return;
+        if (transcript.Length == 0 && !ev.EndOfTurn) return;
 
         lock (_assemblyLock)
         {
-            _assemblyPartial = transcript;
-            if (!ev.EndOfTurn || _assemblyTurnCommitted) return;
+            if (transcript.Length > 0)
+                _assemblyPartial = transcript;
+            if (!ev.EndOfTurn) return;
+            if (_assemblyTurnCommitted && !string.IsNullOrEmpty(_assemblyFinalTranscript)) return;
             _assemblyTurnCommitted = true;
+            if (transcript.Length > 0)
+                _assemblyFinalTranscript = transcript;
+            else if (!string.IsNullOrWhiteSpace(_assemblyPartial))
+                _assemblyFinalTranscript = _assemblyPartial;
+            _assemblyEndOfTurnSignal?.TrySetResult(true);
         }
 
-        string cleaned = CloudSttClient.CleanCloudTranscript(transcript, _appState.WakeWord);
+        string cleaned = CloudSttClient.CleanCloudTranscript(_assemblyFinalTranscript ?? transcript, _appState.WakeWord);
         if (cleaned.Length == 0)
         {
-            // Bare wake / empty after strip: stay awake briefly for a follow-up, then idle timeout applies.
             ResetAssemblyAiTurnState();
             return;
         }
 
-        // Local wake residual must not race this commit.
-        ClearLocalCommandCaptureForAssemblyAi(cancelSilenceOnly: true);
+        lock (_assemblyLock) _assemblyFinalTranscript = cleaned;
 
-        List<Action> events;
+        // While PTT is still held, mirror live text into the capture buffer; commit happens on release.
         lock (_stateLock)
         {
-            if (_disposed || !_appState.IsSessionAwake) return;
-            lock (_assemblyLock) _assemblyFinalTranscript = cleaned;
-            if (!_isCommandActive)
-            {
-                events = ActivateCommandCaptureLocked(
-                    initialCommand: cleaned,
-                    asSteering: _hasRunningTask(),
-                    viaWakeWord: false,
-                    manualTrigger: false,
-                    baseline: string.Empty);
-            }
-            else
-            {
-                _latestCommandText = cleaned;
-                events = [];
-            }
-        }
-        DispatchEvents(events);
-
-        // Entity-aware end-of-turn: commit immediately so the prompt fires fast.
-        if (_hasRunningTask())
-        {
-            SteeringNoteReceived?.Invoke(cleaned, true);
-            ResetAssemblyAiTurnState();
-        }
-        else
-        {
-            CommitCommand();
+            if (_disposed) return;
+            _latestCommandText = cleaned;
         }
     }
 
@@ -298,7 +430,6 @@ public sealed partial class WakeAndSttController
         {
             var text = _assemblyFinalTranscript;
             _assemblyFinalTranscript = null;
-            // Critical: allow the next utterance in this awake session to stream and commit.
             _assemblyTurnCommitted = false;
             _assemblyPartial = string.Empty;
             return text;
@@ -307,7 +438,7 @@ public sealed partial class WakeAndSttController
 
     /// <summary>
     /// Clears residual Earlybird/Windows command capture so local English-only text cannot double-fire
-    /// while AssemblyAI owns the awake session.
+    /// while AssemblyAI owns Push-to-Talk.
     /// </summary>
     private void ClearLocalCommandCaptureForAssemblyAi(bool cancelSilenceOnly = false)
     {
@@ -321,10 +452,10 @@ public sealed partial class WakeAndSttController
             _saidMeanwhile = null;
             if (!cancelSilenceOnly)
             {
+                // Keep PTT capture flags; only clear transcript residue from local engines.
                 _latestCommandText = string.Empty;
-                ResetCaptureFieldsLocked();
-                BeginTranscriptLocked();
                 _lastProcessedTranscriptLength = 0;
+                BeginTranscriptLocked();
                 resetEarlybird = _usingEarlybird;
             }
         }
@@ -341,8 +472,8 @@ public sealed partial class WakeAndSttController
         }
     }
 
-    /// <summary>Test helper: attach a client as the live AssemblyAI session without opening a real WebSocket.</summary>
-    internal void AttachAssemblyAiClientForTest(AssemblyAiRealtimeClient client)
+    /// <summary>Test helper: attach a connected client as the live AssemblyAI PTT session.</summary>
+    internal void AttachAssemblyAiClientForTest(AssemblyAiRealtimeClient client, bool pttActive = true)
     {
         ArgumentNullException.ThrowIfNull(client);
         lock (_assemblyLock)
@@ -354,7 +485,9 @@ public sealed partial class WakeAndSttController
             _assemblySessionGeneration++;
             ResetAssemblyAiTurnStateLocked();
             _assemblyPcmScratch.Clear();
+            _assemblyConnectBuffer.Clear();
             _assemblyConnecting = false;
+            _assemblyPttActive = pttActive;
             _assemblyClient = client;
             client.EventReceived += OnAssemblyAiEvent;
             client.Faulted += OnAssemblyAiFault;
@@ -362,9 +495,47 @@ public sealed partial class WakeAndSttController
         }
     }
 
-    /// <summary>Test helper: raise a parsed AssemblyAI event on the controller.</summary>
+    /// <summary>Test helper: mark the session as connecting so PCM is buffered until connect completes.</summary>
+    internal AssemblyAiRealtimeClient MarkAssemblyAiConnectingForTest()
+    {
+        lock (_assemblyLock)
+        {
+            _assemblyPttActive = true;
+            _assemblyConnecting = true;
+            if (_assemblyClient is null)
+            {
+                var client = new AssemblyAiRealtimeClient();
+                _assemblyClient = client;
+                client.EventReceived += OnAssemblyAiEvent;
+                client.Faulted += OnAssemblyAiFault;
+            }
+            return _assemblyClient!;
+        }
+    }
+
+    /// <summary>Test helper: finish connect and flush the connect buffer into the client.</summary>
+    internal async Task CompleteAssemblyAiConnectForTestAsync()
+    {
+        AssemblyAiRealtimeClient? client;
+        byte[]? buffered;
+        lock (_assemblyLock)
+        {
+            client = _assemblyClient;
+            _assemblyConnecting = false;
+            client?.MarkConnectedForTest();
+            buffered = _assemblyConnectBuffer.Count > 0 ? _assemblyConnectBuffer.ToArray() : null;
+            _assemblyConnectBuffer.Clear();
+        }
+        if (client is not null && buffered is { Length: > 0 })
+            await client.SendPcm16Async(buffered).ConfigureAwait(false);
+    }
+
     internal void RaiseAssemblyAiEventForTest(AssemblyAiSessionEvent ev) => OnAssemblyAiEvent(ev);
 
-    /// <summary>Test helper: feed PCM the same way the mic path does while awake.</summary>
     internal void FeedAssemblyAiPcmForTest(ReadOnlySpan<short> pcm16k) => FeedAssemblyAiPcm(pcm16k);
+
+    internal bool AssemblyAiPttActiveForTest
+    {
+        get { lock (_assemblyLock) return _assemblyPttActive; }
+    }
 }
