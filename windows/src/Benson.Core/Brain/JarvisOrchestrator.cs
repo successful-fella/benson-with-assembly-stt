@@ -1088,20 +1088,7 @@ public sealed partial class JarvisOrchestrator : IDisposable
                 // After a last look the user may be speaking again, and all of this has been done.
                 if (isCurrentTask && !hasRested) RestAfterWork();
                 if (isCurrentTask && watched is not null && run.Outcome != TaskRunOutcome.Cancelled) LeaveWatched(watched, run);
-                // Wake-word / shortcut sessions stop after the job so STT is not left open.
-                // A cancelled run was replaced (joined / superseded) — keep listening for the new command.
-                bool cancelled = run.Outcome == TaskRunOutcome.Cancelled || taskToken.IsCancellationRequested;
-                if (ListeningSessionPolicy.ShouldStopAfterJob(
-                        run.WasSideTalk,
-                        run.SaidNext is not null,
-                        hasRested,
-                        staysOn: _state.StaysOn,
-                        shortAnswerOpen: ShortAnswerWindow.IsOpenNow,
-                        confirmationPending: _state.PendingConfirmation is not null,
-                        wasCancelled: cancelled))
-                    _forceSleepStt();
-                else if (!run.WasSideTalk && !hasRested)
-                    _openMicStillInUse();
+                if (!run.WasSideTalk && !hasRested) _openMicStillInUse();
                 // What the user has asked for since then belongs to the conversation that they see.
                 lock (_lock) startsAfresh &= _activeTaskId == taskId && _wantsNewSession;
                 if (startsAfresh)
@@ -2420,7 +2407,6 @@ public sealed partial class JarvisOrchestrator : IDisposable
             }
             rested = (Environment.TickCount64, _ax.GetFrontmostApp().Pid);
             RestAfterWork();
-            // End-check rest keeps the session briefly; the outer finally closes listening when the look is done.
             _openMicStillInUse();
             return true;
         }

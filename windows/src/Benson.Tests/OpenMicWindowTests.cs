@@ -125,16 +125,18 @@ public sealed class OpenMicWindowTests
 
     [Test]
     [CancelAfter(60_000)]
-    public async Task ACommandStopsListeningWhenItFinishes()
+    public async Task ACommandKeepsItListeningForAnotherFiveMinutes()
     {
         using var rig = Awake(new NameCheckTests.Rig(_ => Finished, judge: null), lastUsed: 290);
         rig.Say("open the budget file");
         await NameCheckTests.Until(() => rig.Tasks.Count == 1, "the command is done");
         await rig.Resting();
         rig.State.HideReply();
-        // Wake-word / shortcut sessions end after the job so STT is not left open.
+        Assert.That(rig.Voice.CloseOpenMicIfUnused(Now + 280), Is.False);
+        Assert.That(rig.State.IsSessionAwake, Is.True);
+        Assert.That(rig.Voice.CloseOpenMicIfUnused(Now + 301), Is.True);
         Assert.That(rig.State.IsSessionAwake, Is.False);
-        Assert.That(ListeningSessionPolicy.ShouldStopAfterJob(false, false, false), Is.True);
+        Assert.That(rig.Sounds.Played.Last(), Is.EqualTo(SoundCue.SessionClosed));
     }
 
     /// <summary>Dropped by the word rules, by the helper, by the model and by the name check: none of it is use.</summary>
@@ -177,27 +179,26 @@ public sealed class OpenMicWindowTests
         Assert.That(File.ReadAllText(rig.LogPath()), Does.Contain("Standby: the talk is with someone else"));
         Assert.That(rig.Model.Bodies, Is.Empty);
 
-        // Its name wakes it again; after that job finishes, listening stops.
+        // Its name wakes it again.
         rig.Say("Benson, open the budget file");
         await NameCheckTests.Until(() => rig.Tasks.Count == 1, "the command is done");
-        await rig.Resting();
-        Assert.That(rig.State.IsSessionAwake, Is.False);
+        Assert.That(rig.State.IsSessionAwake, Is.True);
     }
 
     [Test]
     [CancelAfter(60_000)]
-    public async Task ItStaysAwakeWhileWorkingThenStopsWhenDone()
+    public async Task ItWaitsForAWorkingBensonAndThenCountsFromTheEnd()
     {
         using var gate = new ManualResetEventSlim();
         using var rig = Awake(new NameCheckTests.Rig(_ => { gate.Wait(20_000); return Finished; }, judge: null), lastUsed: 0);
         rig.Say("open the budget file");
         await NameCheckTests.Until(() => rig.Model.Bodies.Count == 1, "the model is asked");
-        Assert.That(rig.Voice.CloseOpenMicIfUnused(Now + 10_000), Is.False, "still working");
-        Assert.That(rig.State.IsSessionAwake, Is.True);
+        Assert.That(rig.Voice.CloseOpenMicIfUnused(Now + 10_000), Is.False);
         gate.Set();
         await rig.Resting();
         rig.State.HideReply();
-        Assert.That(rig.State.IsSessionAwake, Is.False, "auto-stop after the job");
+        Assert.That(rig.Voice.CloseOpenMicIfUnused(Now + 10_299), Is.False);
+        Assert.That(rig.Voice.CloseOpenMicIfUnused(Now + 10_302), Is.True);
     }
 
     [Test]

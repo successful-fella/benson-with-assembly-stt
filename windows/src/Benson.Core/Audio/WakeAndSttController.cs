@@ -350,6 +350,14 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             MicrophoneIsWantedAgain();
         }
 
+        if (e.PropertyName == nameof(AppState.IsSessionAwake)
+            && _appState.IsSessionAwake
+            && WantsAssemblyAiCommandStt)
+        {
+            // Drop residual local wake-word audio so "Hey Benson" → "Heavens and" cannot fire as a follow-up.
+            ClearLocalCommandCaptureForAssemblyAi();
+        }
+
         if (e.PropertyName is nameof(AppState.IsSessionAwake)
             or nameof(AppState.IsWakeListeningEnabled)
             or nameof(AppState.IsListeningPausedForLock)
@@ -1625,10 +1633,13 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
         }
         if (muted) return;
 
-        if (WantsAssemblyAiCommandStt && _appState.IsSessionAwake && pcm16k.Length > 0)
+        bool assemblyOwnsCommands = SuppressesLocalCommandStt;
+        if (assemblyOwnsCommands && pcm16k.Length > 0)
             FeedAssemblyAiPcm(pcm16k);
 
-        if (!usingEb && pcm16k.Length > 0)
+        // While AssemblyAI owns awake command STT, do not feed Windows Speech for commands.
+        // Earlybird still runs only while sleeping (wake-word); see emitEarlybirdChunk below.
+        if (!usingEb && !assemblyOwnsCommands && pcm16k.Length > 0)
         {
             bool running;
             lock (_stateLock) running = _isRunning;
@@ -1825,7 +1836,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
         if (speechBegan) NoteSpeechBegan();
         bool afresh = emitLouderVoice is { } from && ListenAfreshFrom(from);
-        if (!afresh && emitEarlybirdChunk is { Length: > 0 })
+        // Awake + AssemblyAI: only AssemblyAI transcribes commands. Keep Earlybird PCM for wake while sleeping.
+        if (!afresh && emitEarlybirdChunk is { Length: > 0 } && !SuppressesLocalCommandStt)
         {
             _earlybird.FeedPcm16(emitEarlybirdChunk);
         }
@@ -1853,6 +1865,7 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     private void OnWindowsTranscriptReceived(string text, bool isFinal)
     {
+        if (SuppressesLocalCommandStt) return;
         lock (_stateLock)
         {
             if (!_isRunning || _usingEarlybird) return;
@@ -1889,6 +1902,9 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     internal void TakeLiveWords(EarlybirdUpdate update)
     {
+        // AssemblyAI owns command STT while awake — ignore Earlybird/Parakeet partials so they cannot double-fire.
+        if (SuppressesLocalCommandStt) return;
+
         lock (_stateLock)
         {
             // Also in the moment before that: a late word of the command would start one of its own, without any sound,
@@ -2093,6 +2109,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
     private void HandleAcousticSilence(int silenceMs)
     {
         MuteOnceSaid();
+        // AssemblyAI end-of-turn commits commands; local VAD silence must not race a parallel Earlybird commit.
+        if (SuppressesLocalCommandStt) return;
         string? warmupPartial = null;
         (string Partial, bool FromOpen)? draftRequest = null;
         bool commitNow = false;
@@ -2198,6 +2216,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
 
     private void HandleTranscriptInternal(string fullText, bool isFinal)
     {
+        // Awake AssemblyAI sessions must not accept local Earlybird/Windows transcripts as commands.
+        if (SuppressesLocalCommandStt) return;
         var lower = fullText.ToLowerInvariant();
         var previewWords = fullText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var preview = previewWords.Length <= 8
@@ -3391,6 +3411,15 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             return;
         }
 
+        // Awake AssemblyAI session: never fall through to Earlybird/Parakeet (duplicate garbled English).
+        if (SuppressesLocalCommandStt)
+        {
+            if (cmd.Length > 0) LogIgnored("AssemblyAI owns command STT", shown.Length > 0 ? shown : cmd);
+            ResetPhaseToSleepingIfIdle();
+            if (isRunning) BeginRecognitionSession();
+            return;
+        }
+
         if (usedEarlybird)
         {
             float cachedMinConf = cachedEarlybirdUpdate is { Words.Count: > 0 }
@@ -4235,6 +4264,8 @@ public sealed partial class WakeAndSttController : IReplyListener, IDisposable
             BeginTranscriptLocked();
             ResetCaptureFieldsLocked();
         }
+        // Next AssemblyAI utterance in this awake session must stream and commit again.
+        ResetAssemblyAiTurnState();
 
         long? since = null;
         if (goesOn && usingEb)

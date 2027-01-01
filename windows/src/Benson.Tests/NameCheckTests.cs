@@ -341,8 +341,7 @@ public sealed class NameCheckTests
         await Until(() => rig.Tasks.Count > 0, "the task is over");
         Assert.That(rig.Input.Typed, isDone ? Is.EqualTo(new[] { "Benson is booking the table" }) : Is.Empty);
         Assert.That(rig.Replies, Is.Empty, "and else it leaves no trace");
-        // A finished command stops active listening; talk that was not for Benson leaves the session as it was.
-        Assert.That(rig.State.IsSessionAwake, Is.EqualTo(!isDone));
+        Assert.That(rig.State.IsSessionAwake, Is.True);
     }
 
     // ---------------- from the words to the reply ----------------
@@ -429,7 +428,7 @@ public sealed class NameCheckTests
         Assert.That(rig.Model.Bodies.Last().Contains("\"stream\":true"), Is.EqualTo(streams));
         if (acts) Assert.That(rig.Input.Typed, Is.EqualTo(new[] { "budget" }));
         else Assert.That(rig.Replies.Last(), Does.Contain("as you asked"));
-        Assert.That(rig.State.IsSessionAwake, Is.False, "active listening stops when the job finishes");
+        Assert.That(rig.State.IsSessionAwake, Is.True);
         Assert.That(File.ReadAllText(rig.LogPath()).Split('\n').Where(l => l.Contains("Name check")),
             Has.All.Contains("said to Benson").And.All.Not.Contains("budget"));
     }
@@ -443,7 +442,7 @@ public sealed class NameCheckTests
         await rig.Resting();
         Assert.That(rig.Jev.Requests, Is.Empty);
         Assert.That(rig.Replies, Is.Not.Empty);
-        Assert.That(rig.State.IsSessionAwake, Is.False, "active listening stops when the job finishes");
+        Assert.That(rig.State.IsSessionAwake, Is.True);
     }
 
     /// <summary>"What should the message say?" "Say it's from you, Benson, as a test": an answer is never judged as talk about Benson.</summary>
@@ -649,7 +648,6 @@ public sealed class NameCheckTests
         verdict.SetResult(About);
         await rig.Resting();
         await Task.Delay(2500);
-        // Talk about Benson is side talk: DropTalkAfterMention only sleeps when that sentence woke Benson.
         Assert.That(rig.State.IsSessionAwake, Is.EqualTo(wasAwake));
         Assert.That(rig.Replies, Is.Empty);
         Assert.That(rig.Sounds.Played, Is.Empty);
@@ -710,11 +708,9 @@ public sealed class NameCheckTests
         await rig.Resting();
         Assert.That(rig.Jev.Requests.Single().Sentence, Is.EqualTo("Benson can sort out your photos"));
         Assert.That(rig.Replies, verdict == Said ? Is.Not.Empty : Is.Empty);
-        // Said-to-Benson jobs auto-stop listening; talk about Benson is not a job that closes the session.
-        Assert.That(rig.State.IsSessionAwake, Is.EqualTo(verdict != Said));
+        Assert.That(rig.State.IsSessionAwake, Is.True);
 
         // Without the name the open-mic check asks, about the words alone.
-        if (!rig.State.IsSessionAwake) rig.State.IsSessionAwake = true;
         rig.Brain.HandleUserCommand("open the budget file", fromOpenSession: true);
         await rig.Resting();
         Assert.That(rig.Jev.Requests.Last().Sentence, Is.EqualTo("open the budget file"));
@@ -749,7 +745,7 @@ public sealed class NameCheckTests
         Assert.That(rig.Sounds.Played.Contains(SoundCue.Wake), Is.EqualTo(verdict == Said));
         Assert.That(rig.Model.Bodies.Any(b => b.Contains("newest one first")), Is.EqualTo(verdict == Said));
         Assert.That(rig.Tasks.Single().Outcome, Is.EqualTo(TaskRunOutcome.Completed), "the task goes on");
-        Assert.That(rig.State.IsSessionAwake, Is.False, "active listening stops when the job finishes");
+        Assert.That(rig.State.IsSessionAwake, Is.True);
     }
 
     /// <summary>The answer to the older words waits until it is known who the newer ones are for.</summary>

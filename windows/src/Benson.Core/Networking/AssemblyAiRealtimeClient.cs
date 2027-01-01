@@ -32,7 +32,22 @@ public sealed class AssemblyAiRealtimeClient : IAsyncDisposable
 
     public bool IsConnected
     {
-        get { lock (_sendLock) return _connected && _socket?.State == WebSocketState.Open; }
+        get
+        {
+            lock (_sendLock)
+            {
+                if (_connectedForTest) return true;
+                return _connected && _socket?.State == WebSocketState.Open;
+            }
+        }
+    }
+
+    private bool _connectedForTest;
+
+    /// <summary>Marks the client connected without a live socket so unit tests can drive event/PCM paths.</summary>
+    internal void MarkConnectedForTest()
+    {
+        lock (_sendLock) _connectedForTest = true;
     }
 
     public event Action<AssemblyAiSessionEvent>? EventReceived;
